@@ -65,6 +65,21 @@ export class AutenticacionService implements AutenticacionUseCase {
   async iniciarSesion(cmd: { correo: string; clave: string; ip: string; cliente: Cliente }): Promise<ResultadoIngreso> {
     const correo = normalizarCorreo(cmd.correo);
     const claveLimite = `login:intentos:${correo}:${cmd.ip}`;
+    await this.exigirSinBloqueo(claveLimite);
+
+    const cuenta = await this.usuarios.buscarPorEmail(correo);
+    const valida = await this.claveValida(cuenta, cmd.clave);
+    if (!cuenta || !valida) {
+      await this.registrarIngresoFallido(cuenta, correo, claveLimite, cmd.ip);
+      throw new NoAutenticadoError('CREDENCIALES_INVALIDAS', 'Correo o contraseña incorrectos');
+    }
+    await this.limitador.reiniciar(claveLimite);
+    exigirCuentaHabilitada(cuenta);
+    return this.continuar(cuenta, cmd.cliente, ['pwd'], cmd.ip);
+  }
+
+  /** Tras varios intentos fallidos desde la misma IP, el correo queda bloqueado un rato. */
+  private async exigirSinBloqueo(claveLimite: string): Promise<void> {
     const espera = await this.limitador.bloqueadoPor(claveLimite, LIMITES.intentosLogin);
     if (espera > 0) {
       throw new DemasiadosIntentosError(
@@ -72,36 +87,25 @@ export class AutenticacionService implements AutenticacionUseCase {
         espera,
       );
     }
+  }
 
-    const cuenta = await this.usuarios.buscarPorEmail(correo);
-    // Sin cuenta o sin contraseña igual se calcula un hash: el tiempo de respuesta no revela si existe.
+  /** Sin cuenta o sin contraseña igual se calcula un hash: el tiempo de respuesta no revela si existe. */
+  private async claveValida(cuenta: CuentaUsuario | null, clave: string): Promise<boolean> {
     const hash = cuenta?.passwordHash ?? (await (this.hashFicticio ??= this.hasher.hash('cuenta-inexistente-cootep')));
-    const valida = (await this.hasher.verificar(hash, cmd.clave)) && Boolean(cuenta?.passwordHash);
-    if (!cuenta || !valida) {
-      await this.limitador.registrarFallo(claveLimite, LIMITES.ventanaLoginSeg);
-      await this.auditoria.registrar({
-        ambito: 'GLOBAL',
-        actorId: cuenta?.id ?? USUARIO_DESCONOCIDO,
-        actorRol: cuenta ? rolPrincipal(cuenta.roles) : 'DESCONOCIDO',
-        accion: 'LOGIN_FALLIDO',
-        objetivoTipo: 'CUENTA',
-        objetivoId: correo,
-        ip: cmd.ip,
-      });
-      throw new NoAutenticadoError('CREDENCIALES_INVALIDAS', 'Correo o contraseña incorrectos');
-    }
-    await this.limitador.reiniciar(claveLimite);
+    return (await this.hasher.verificar(hash, clave)) && Boolean(cuenta?.passwordHash);
+  }
 
-    if (!cuenta.activo) {
-      throw new PermisoDenegadoError('CUENTA_INACTIVA', 'Tu cuenta está desactivada. Comunícate con tu agencia');
-    }
-    if (!cuenta.emailVerificado) {
-      throw new PermisoDenegadoError(
-        'CORREO_NO_VERIFICADO',
-        'Confirma tu correo con el enlace que te enviamos antes de ingresar',
-      );
-    }
-    return this.continuar(cuenta, cmd.cliente, ['pwd'], cmd.ip);
+  private async registrarIngresoFallido(cuenta: CuentaUsuario | null, correo: string, claveLimite: string, ip: string): Promise<void> {
+    await this.limitador.registrarFallo(claveLimite, LIMITES.ventanaLoginSeg);
+    await this.auditoria.registrar({
+      ambito: 'GLOBAL',
+      actorId: cuenta?.id ?? USUARIO_DESCONOCIDO,
+      actorRol: cuenta ? rolPrincipal(cuenta.roles) : 'DESCONOCIDO',
+      accion: 'LOGIN_FALLIDO',
+      objetivoTipo: 'CUENTA',
+      objetivoId: correo,
+      ip,
+    });
   }
 
   async continuar(cuenta: CuentaUsuario, cliente: Cliente, amr: string[], ip?: string): Promise<ResultadoIngreso> {
@@ -259,5 +263,18 @@ export class AutenticacionService implements AutenticacionUseCase {
       });
     }
     return { tokenAcceso: acceso.token, expiraEn: acceso.expiraEn, tokenRenovacion, usuario: aPerfil(cuenta) };
+  }
+}
+
+/** Con la clave correcta, la cuenta igual debe estar activa y con el correo confirmado. */
+function exigirCuentaHabilitada(cuenta: CuentaUsuario): void {
+  if (!cuenta.activo) {
+    throw new PermisoDenegadoError('CUENTA_INACTIVA', 'Tu cuenta está desactivada. Comunícate con tu agencia');
+  }
+  if (!cuenta.emailVerificado) {
+    throw new PermisoDenegadoError(
+      'CORREO_NO_VERIFICADO',
+      'Confirma tu correo con el enlace que te enviamos antes de ingresar',
+    );
   }
 }

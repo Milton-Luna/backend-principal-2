@@ -41,20 +41,47 @@ const TAMANO_LOTE = 500;
 
 function leerRegistro(linea: string, hoy: string): RegistroDemo {
   const registro = JSON.parse(sinBom(linea)) as RegistroDemo;
-  const turno = registro.turno;
-  const eventos = registro.eventos;
-  if (!turno || ![turno.id, turno.agenciaId, turno.servicioId, turno.asociadoId].every((id) => isUUID(id)) ||
-      !turno.solicitadoEn || !Number.isFinite(Date.parse(turno.solicitadoEn)) ||
-      fechaLocal(new Date(turno.solicitadoEn)) !== turno.fecha || turno.fecha >= hoy ||
-      !TERMINALES.has(turno.estado) || !Array.isArray(eventos) ||
-      eventos.filter((evento) => evento.estadoNuevo === EstadoTurno.SOLICITADO).length !== 1 ||
-      eventos.at(-1)?.estadoNuevo !== turno.estado ||
-      eventos.some((evento) => !evento.eventoId || !Number.isFinite(Date.parse(evento.ocurridoEn)) ||
-        evento.turnoId !== turno.id || evento.agenciaId !== turno.agenciaId || evento.servicioId !== turno.servicioId ||
-        evento.asociadoId !== turno.asociadoId)) {
+  if (!turnoFinalizadoValido(registro.turno, hoy) || !eventosDelTurno(registro.eventos, registro.turno)) {
     throw new Error('El historial requiere turnos demo finalizados de días anteriores y sus eventos de solicitud y atención.');
   }
   return registro;
+}
+
+/** Un turno de un día anterior, ya terminado, con identificadores válidos y solicitado ese mismo día. */
+function turnoFinalizadoValido(turno: TurnoEntrada | undefined, hoy: string): boolean {
+  if (!turno) return false;
+  return (
+    [turno.id, turno.agenciaId, turno.servicioId, turno.asociadoId].every((id) => isUUID(id)) &&
+    solicitadoEnSuFecha(turno) &&
+    turno.fecha < hoy &&
+    TERMINALES.has(turno.estado)
+  );
+}
+
+function solicitadoEnSuFecha({ solicitadoEn, fecha }: TurnoEntrada): boolean {
+  if (!solicitadoEn || !Number.isFinite(Date.parse(solicitadoEn))) return false;
+  return fechaLocal(new Date(solicitadoEn)) === fecha;
+}
+
+/** Una sola solicitud, el último evento coincide con el estado final y todos son de ese turno. */
+function eventosDelTurno(eventos: EventoEntrada[], turno: TurnoEntrada): boolean {
+  if (!Array.isArray(eventos)) return false;
+  return (
+    eventos.filter((evento) => evento.estadoNuevo === EstadoTurno.SOLICITADO).length === 1 &&
+    eventos.at(-1)?.estadoNuevo === turno.estado &&
+    eventos.every((evento) => eventoValido(evento, turno))
+  );
+}
+
+function eventoValido(evento: EventoEntrada, turno: TurnoEntrada): boolean {
+  return (
+    Boolean(evento.eventoId) &&
+    Number.isFinite(Date.parse(evento.ocurridoEn)) &&
+    evento.turnoId === turno.id &&
+    evento.agenciaId === turno.agenciaId &&
+    evento.servicioId === turno.servicioId &&
+    evento.asociadoId === turno.asociadoId
+  );
 }
 
 async function guardarLote(pool: Pool, db: Db, lote: RegistroDemo[]): Promise<{ turnos: number; eventos: number }> {
@@ -181,12 +208,7 @@ async function asegurarEventosIniciales(db: Db, turno: DatosTurno): Promise<void
     tipoAtencion: turno.tipoAtencion, canal: turno.canal, datos: turno.codigo ? { codigo: turno.codigo } : {},
     origen: ORIGEN_SIMULADO,
   };
-  const reparacion = [{ estado: EstadoTurno.SOLICITADO, ocurridoEn: turno.solicitadoEn, actorId: turno.asociadoId }];
-  if (turno.numero !== null) reparacion.push({ estado: EstadoTurno.EN_ESPERA, ocurridoEn: turno.solicitadoEn, actorId: '' });
-  if (turno.proximoEn) reparacion.push({ estado: EstadoTurno.PROXIMO, ocurridoEn: turno.proximoEn, actorId: '' });
-  if (turno.estado === EstadoTurno.CANCELADO && turno.finEn) {
-    reparacion.push({ estado: EstadoTurno.CANCELADO, ocurridoEn: turno.finEn, actorId: '' });
-  }
+  const reparacion = pasosAReparar(turno);
   for (const [indice, { estado, ocurridoEn, actorId }] of reparacion.entries()) {
     const eventoId = `${turno.id}:demo-reparado:${estado}`;
     await coleccion.updateOne({ eventoId }, { $setOnInsert: {
@@ -196,6 +218,46 @@ async function asegurarEventosIniciales(db: Db, turno: DatosTurno): Promise<void
   }
 }
 
+interface PasoReparado {
+  estado: EstadoTurno;
+  ocurridoEn: DatosTurno['solicitadoEn'];
+  actorId: string;
+}
+
+/** Los eventos que el turno ya debería tener según sus fechas: solicitud, espera, aviso y cancelación. */
+function pasosAReparar(turno: DatosTurno): PasoReparado[] {
+  const pasos: PasoReparado[] = [{ estado: EstadoTurno.SOLICITADO, ocurridoEn: turno.solicitadoEn, actorId: turno.asociadoId }];
+  if (turno.numero !== null) pasos.push({ estado: EstadoTurno.EN_ESPERA, ocurridoEn: turno.solicitadoEn, actorId: '' });
+  if (turno.proximoEn) pasos.push({ estado: EstadoTurno.PROXIMO, ocurridoEn: turno.proximoEn, actorId: '' });
+  if (turno.estado === EstadoTurno.CANCELADO && turno.finEn) {
+    pasos.push({ estado: EstadoTurno.CANCELADO, ocurridoEn: turno.finEn, actorId: '' });
+  }
+  return pasos;
+}
+
+interface Omision {
+  agenciaId: string;
+  motivo: string;
+}
+
+/** Lo que comparten los pasos de dejarPendientes; `turnos` y `omitidas` acumulan el resultado. */
+interface ContextoPendientes {
+  pool: Pool;
+  db: Db;
+  catalogo: CatalogoPort;
+  jornadas: JornadasPort;
+  turnosRepo: TurnoRepository;
+  solicitar: SolicitarTurnoUseCase;
+  reloj: RelojPort;
+  fecha: string;
+  lote: string;
+  turnos: ResumenTurno[];
+  omitidas: Omision[];
+}
+
+/** Errores que solo dejan esa agencia por fuera; cualquier otro detiene el comando. */
+const OMISIONES_ESPERADAS = ['AGENCIA_CERRADA', 'JORNADA_CERRADA', 'TURNO_ACTIVO', 'FILA_NO_EXISTE'];
+
 export async function dejarPendientes(
   pool: Pool, db: Db, catalogo: CatalogoPort, jornadas: JornadasPort, turnosRepo: TurnoRepository,
   solicitar: SolicitarTurnoUseCase, entrada: EntradaPendientes, lote: string,
@@ -203,44 +265,63 @@ export async function dejarPendientes(
 ) {
   validarPendientes(entrada, fechaLocal(reloj.ahora()));
   const { fecha, agencias } = entrada;
-  const dia = new Date(`${fecha}T12:00:00Z`).getUTCDay();
   const turnos: ResumenTurno[] = [];
-  const omitidas: { agenciaId: string; motivo: string }[] = [];
-  if (dia === 0 || dia === 6) return { fecha, lote, pendientes: 0, turnos, omitidas, fueraDeJornada: true };
+  const omitidas: Omision[] = [];
+  if (esFinDeSemana(fecha)) return { fecha, lote, pendientes: 0, turnos, omitidas, fueraDeJornada: true };
 
-  for (const grupo of agencias) {
-    const fila = await catalogo.obtenerFila(grupo.agenciaId, grupo.servicioId);
-    const ahora = reloj.ahora();
-    if (fechaLocal(ahora) !== fecha || !fila?.estaAbierta(ahora) || await jornadas.estaCerrada(grupo.agenciaId, fecha)) {
-      omitidas.push({ agenciaId: grupo.agenciaId, motivo: 'Fuera del horario de atención o jornada cerrada.' });
-      continue;
-    }
-    const reservados = await reservar(pool, grupo, fecha, lote);
-    if (reservados.length < 3) omitidas.push({ agenciaId: grupo.agenciaId, motivo: 'Hay menos de tres asociados de prueba disponibles.' });
-    for (const reserva of reservados) {
-      const idempotencyKey = claveDemo('pendientes', fecha, grupo.agenciaId, lote, reserva.ordinal);
-      try {
-        const turno = await solicitar.ejecutar({
-          asociadoId: reserva.asociado_id, agenciaId: grupo.agenciaId, servicioId: reserva.servicio_id,
-          solicitaPreferencial: false, canal: 'WEB', idempotencyKey,
-        });
-        const persistido = await turnosRepo.obtener(turno.id);
-        if (!persistido) throw new Error('No se encontró la solicitud reservada en PostgreSQL.');
-        await asegurarEventosIniciales(db, persistido.instantanea());
-        if (turno.estado === EstadoTurno.SOLICITADO) {
-          throw new Error('Una solicitud anterior quedó sin activar. Revisa esa fila antes de continuar.');
-        }
-        turnos.push(turno);
-      } catch (error) {
-        if (!(error instanceof ErrorDeDominio) || !['AGENCIA_CERRADA', 'JORNADA_CERRADA', 'TURNO_ACTIVO', 'FILA_NO_EXISTE'].includes(error.codigo)) {
-          throw error;
-        }
-        omitidas.push({ agenciaId: grupo.agenciaId, motivo: error.message });
-      }
-    }
-  }
+  const contexto: ContextoPendientes = { pool, db, catalogo, jornadas, turnosRepo, solicitar, reloj, fecha, lote, turnos, omitidas };
+  for (const grupo of agencias) await dejarPendientesDelGrupo(contexto, grupo);
   return {
     fecha, lote, pendientes: turnos.filter((turno) => ESTADOS_ACTIVOS.has(turno.estado)).length,
     turnos, omitidas, fueraDeJornada: turnos.length === 0,
   };
+}
+
+function esFinDeSemana(fecha: string): boolean {
+  const dia = new Date(`${fecha}T12:00:00Z`).getUTCDay();
+  return dia === 0 || dia === 6;
+}
+
+async function dejarPendientesDelGrupo(c: ContextoPendientes, grupo: GrupoPendientes): Promise<void> {
+  if (!(await agenciaAtendiendo(c, grupo))) {
+    c.omitidas.push({ agenciaId: grupo.agenciaId, motivo: 'Fuera del horario de atención o jornada cerrada.' });
+    return;
+  }
+  const reservados = await reservar(c.pool, grupo, c.fecha, c.lote);
+  if (reservados.length < 3) c.omitidas.push({ agenciaId: grupo.agenciaId, motivo: 'Hay menos de tres asociados de prueba disponibles.' });
+  for (const reserva of reservados) {
+    try {
+      c.turnos.push(await solicitarReservado(c, grupo, reserva));
+    } catch (error) {
+      if (!esOmisionEsperada(error)) throw error;
+      c.omitidas.push({ agenciaId: grupo.agenciaId, motivo: error.message });
+    }
+  }
+}
+
+/** Es la fecha pedida, la fila está en horario y nadie cerró la jornada. */
+async function agenciaAtendiendo(c: ContextoPendientes, grupo: GrupoPendientes): Promise<boolean> {
+  const fila = await c.catalogo.obtenerFila(grupo.agenciaId, grupo.servicioId);
+  const ahora = c.reloj.ahora();
+  if (fechaLocal(ahora) !== c.fecha || !fila?.estaAbierta(ahora)) return false;
+  return !(await c.jornadas.estaCerrada(grupo.agenciaId, c.fecha));
+}
+
+async function solicitarReservado(c: ContextoPendientes, grupo: GrupoPendientes, reserva: ReservaPendiente): Promise<ResumenTurno> {
+  const idempotencyKey = claveDemo('pendientes', c.fecha, grupo.agenciaId, c.lote, reserva.ordinal);
+  const turno = await c.solicitar.ejecutar({
+    asociadoId: reserva.asociado_id, agenciaId: grupo.agenciaId, servicioId: reserva.servicio_id,
+    solicitaPreferencial: false, canal: 'WEB', idempotencyKey,
+  });
+  const persistido = await c.turnosRepo.obtener(turno.id);
+  if (!persistido) throw new Error('No se encontró la solicitud reservada en PostgreSQL.');
+  await asegurarEventosIniciales(c.db, persistido.instantanea());
+  if (turno.estado === EstadoTurno.SOLICITADO) {
+    throw new Error('Una solicitud anterior quedó sin activar. Revisa esa fila antes de continuar.');
+  }
+  return turno;
+}
+
+function esOmisionEsperada(error: unknown): error is ErrorDeDominio {
+  return error instanceof ErrorDeDominio && OMISIONES_ESPERADAS.includes(error.codigo);
 }

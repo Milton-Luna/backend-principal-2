@@ -14,6 +14,17 @@ interface DatosFila {
   parametros: Record<string, string>;
 }
 
+/** Valores de fábrica, los mismos de 02-datos-prueba.sql. */
+const PARAMETROS_DE_FABRICA: Record<string, string> = {
+  HORARIO_APERTURA: '08:00',
+  HORARIO_CIERRE: '16:00',
+  N_PROXIMO: '3',
+  MAX_PREFERENCIALES_SEGUIDOS: '2',
+  EDAD_ADULTO_MAYOR: '60',
+  T_CONFIRMACION_MIN: '5',
+  T_LLAMADO_MIN: '3',
+};
+
 /** 10 minutos: el catálogo cambia muy poco y se consulta en cada solicitud de turno. */
 const TTL_CATALOGO_SEGUNDOS = 600;
 
@@ -37,19 +48,20 @@ export class CatalogoPgAdapter implements CatalogoPort {
       if (!datos) return null;
       await this.cache.guardar(clave, datos, TTL_CATALOGO_SEGUNDOS);
     }
-    const p = datos.parametros;
+    // Los parámetros que nadie configuró toman su valor de fábrica.
+    const p = { ...PARAMETROS_DE_FABRICA, ...datos.parametros };
     return new Fila(
       datos.agenciaId,
       datos.servicioId,
       datos.prefijo,
       datos.ventanillas,
-      { apertura: p.HORARIO_APERTURA ?? '08:00', cierre: p.HORARIO_CIERRE ?? '16:00' },
+      { apertura: p.HORARIO_APERTURA, cierre: p.HORARIO_CIERRE },
       {
-        nProximo: Number(p.N_PROXIMO ?? 3),
-        maxPreferencialesSeguidos: Number(p.MAX_PREFERENCIALES_SEGUIDOS ?? 2),
-        edadAdultoMayor: Number(p.EDAD_ADULTO_MAYOR ?? 60),
-        tConfirmacionMin: Number(p.T_CONFIRMACION_MIN ?? 5),
-        tLlamadoMin: Number(p.T_LLAMADO_MIN ?? 3),
+        nProximo: Number(p.N_PROXIMO),
+        maxPreferencialesSeguidos: Number(p.MAX_PREFERENCIALES_SEGUIDOS),
+        edadAdultoMayor: Number(p.EDAD_ADULTO_MAYOR),
+        tConfirmacionMin: Number(p.T_CONFIRMACION_MIN),
+        tLlamadoMin: Number(p.T_LLAMADO_MIN),
       },
       datos.activa,
     );

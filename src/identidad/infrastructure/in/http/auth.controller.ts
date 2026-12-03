@@ -28,7 +28,11 @@ import {
   type SesionEmitida,
 } from '../../../application/ports/in/autenticacion.use-case';
 import { CUENTAS, type CuentasUseCase } from '../../../application/ports/in/cuentas.use-case';
-import { INICIO_FEDERADO, type InicioFederadoUseCase } from '../../../application/ports/in/inicio-federado.use-case';
+import {
+  INICIO_FEDERADO,
+  type InicioFederadoUseCase,
+  type ResultadoFederado,
+} from '../../../application/ports/in/inicio-federado.use-case';
 import { esProveedorOidc, type ProveedorOidc } from '../../../application/ports/out/identidad.ports';
 import type { Cliente } from '../../../application/ports/out/sesiones.port';
 import {
@@ -212,18 +216,12 @@ export class AuthController {
       return res.redirect(302, `${web}?error=${encodeURIComponent(query.error ?? 'OIDC_CANCELADO')}`);
     }
     try {
-      const { cliente, resultado, codigoCanje } = await this.federado.completar({
+      const federado = await this.federado.completar({
         proveedor: this.proveedor(proveedor),
         codigo: query.code,
         state: query.state,
       });
-      const destino = cliente === 'movil' ? ESQUEMA_MOVIL : web;
-      if (resultado.estado === 'PASO_PENDIENTE') {
-        return res.redirect(302, `${destino}?${new URLSearchParams({ reto: resultado.reto, paso: resultado.paso })}`);
-      }
-      if (cliente === 'movil') return res.redirect(302, `${destino}?codigo=${codigoCanje}`);
-      fijarCookieSesion(res, resultado.sesion.tokenRenovacion);
-      return res.redirect(302, `${destino}?oidc=ok`);
+      return res.redirect(302, destinoTrasGoogle(federado, web, res));
     } catch (error) {
       const codigo = (error as { codigo?: string }).codigo ?? 'OIDC_FALLIDO';
       return res.redirect(302, `${web}?error=${encodeURIComponent(codigo)}`);
@@ -257,4 +255,18 @@ export class AuthController {
       ...(cliente === 'movil' ? { tokenRenovacion: s.tokenRenovacion } : {}),
     };
   }
+}
+
+/**
+ * Adónde vuelve la persona después de Google: a la app (su esquema propio) o a la web.
+ * Con un paso pendiente lleva el reto; si no, la app recibe el código de canje y la web, la cookie.
+ */
+function destinoTrasGoogle({ cliente, resultado, codigoCanje }: ResultadoFederado, web: string, res: Response): string {
+  const destino = cliente === 'movil' ? ESQUEMA_MOVIL : web;
+  if (resultado.estado === 'PASO_PENDIENTE') {
+    return `${destino}?${new URLSearchParams({ reto: resultado.reto, paso: resultado.paso })}`;
+  }
+  if (cliente === 'movil') return `${destino}?codigo=${codigoCanje}`;
+  fijarCookieSesion(res, resultado.sesion.tokenRenovacion);
+  return `${destino}?oidc=ok`;
 }

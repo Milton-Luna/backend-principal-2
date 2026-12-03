@@ -1,6 +1,7 @@
 import { ServicioNoDisponibleError } from '../../../compartido/application/errores-aplicacion';
 import { ConflictoError, NoEncontradoError, ReglaNegocioError } from '../../../compartido/domain/errores';
 import { fechaLocal } from '../../../compartido/domain/tiempo';
+import type { Fila } from '../../domain/fila';
 import { PoliticaPreferencial } from '../../domain/politica-preferencial';
 import { Turno } from '../../domain/turno';
 import type { SolicitarTurnoComando, SolicitarTurnoUseCase } from '../ports/in/solicitar-turno.use-case';
@@ -43,20 +44,7 @@ export class SolicitarTurnoService implements SolicitarTurnoUseCase {
     if (previo) return resumir(previo, null);
 
     const ahora = this.reloj.ahora();
-    const fila = await this.catalogo.obtenerFila(comando.agenciaId, comando.servicioId);
-    if (!fila || !fila.activa) {
-      throw new NoEncontradoError('FILA_NO_EXISTE', 'La agencia no ofrece ese servicio');
-    }
-    if (!fila.estaAbierta(ahora)) {
-      throw new ReglaNegocioError(
-        'AGENCIA_CERRADA',
-        `La agencia atiende de ${fila.horario.apertura} a ${fila.horario.cierre}`,
-      );
-    }
-    if (await this.jornadas?.estaCerrada(comando.agenciaId, fechaLocal(ahora))) {
-      throw new ReglaNegocioError('JORNADA_CERRADA', 'La agencia cerró la jornada de hoy. Puedes pedir turno en otra agencia o mañana.');
-    }
-
+    const fila = await this.filaAbierta(comando, ahora);
     const tipo = PoliticaPreferencial.tipoAtencion({
       fechaNacimiento: await this.perfiles.fechaNacimiento(comando.asociadoId),
       autodeclarada: comando.solicitaPreferencial,
@@ -75,28 +63,10 @@ export class SolicitarTurnoService implements SolicitarTurnoUseCase {
       idempotencyKey: comando.idempotencyKey,
     });
 
-    try {
-      await this.turnos.guardarNuevo(turno);
-    } catch (error) {
-      // Dos solicitudes simultáneas con la misma clave: la segunda devuelve el turno de la primera.
-      if (error instanceof ConflictoError) {
-        const mismo = await this.turnos.buscarPorIdempotencia(comando.asociadoId, comando.idempotencyKey);
-        if (mismo) return resumir(mismo, null);
-      }
-      throw error;
-    }
+    const repetido = await this.guardarNuevo(turno, comando);
+    if (repetido) return repetido;
 
-    let encolado: ResultadoEncolar;
-    try {
-      encolado = await this.motor.encolar(fila.id, turno.id, tipo, fila.parametros.maxPreferencialesSeguidos);
-    } catch {
-      // Compensación: el turno no quedó en la fila, así que se cancela y libera RN-01.
-      turno.cancelar('ERROR_ENCOLADO', null, ahora);
-      await this.turnos.actualizar(turno);
-      await publicarEventos(turno, this.eventos, this.ids);
-      throw new ServicioNoDisponibleError('No se pudo encolar el turno; intente de nuevo');
-    }
-
+    const encolado = await this.encolar(turno, fila, ahora);
     turno.asignarNumero(encolado.numero, fila.codigoPara(encolado.numero));
     turno.ponerEnEspera(ahora);
     if (fila.debeMarcarseProximo(encolado.personasDelante)) {
@@ -114,6 +84,52 @@ export class SolicitarTurnoService implements SolicitarTurnoUseCase {
     await this.notificador.filaActualizada(fila.id);
     await this.notificador.turnoActualizado(turno.asociadoId, resumen);
     return resumen;
+  }
+
+  /** RN-03 y RN-13: la fila existe, está en horario y la jornada de hoy no se cerró antes. */
+  private async filaAbierta(comando: SolicitarTurnoComando, ahora: Date): Promise<Fila> {
+    const fila = await this.catalogo.obtenerFila(comando.agenciaId, comando.servicioId);
+    if (!fila || !fila.activa) {
+      throw new NoEncontradoError('FILA_NO_EXISTE', 'La agencia no ofrece ese servicio');
+    }
+    if (!fila.estaAbierta(ahora)) {
+      throw new ReglaNegocioError(
+        'AGENCIA_CERRADA',
+        `La agencia atiende de ${fila.horario.apertura} a ${fila.horario.cierre}`,
+      );
+    }
+    if (await this.jornadas?.estaCerrada(comando.agenciaId, fechaLocal(ahora))) {
+      throw new ReglaNegocioError('JORNADA_CERRADA', 'La agencia cerró la jornada de hoy. Puedes pedir turno en otra agencia o mañana.');
+    }
+    return fila;
+  }
+
+  /**
+   * RN-01 por índice único. Dos solicitudes simultáneas con la misma clave: la segunda devuelve el
+   * turno de la primera (null = se guardó este turno).
+   */
+  private async guardarNuevo(turno: Turno, comando: SolicitarTurnoComando): Promise<ResumenTurno | null> {
+    try {
+      await this.turnos.guardarNuevo(turno);
+      return null;
+    } catch (error) {
+      if (!(error instanceof ConflictoError)) throw error;
+      const mismo = await this.turnos.buscarPorIdempotencia(comando.asociadoId, comando.idempotencyKey);
+      if (mismo) return resumir(mismo, null);
+      throw error;
+    }
+  }
+
+  /** Si el motor no lo encola, compensa: el turno se cancela y libera RN-01. */
+  private async encolar(turno: Turno, fila: Fila, ahora: Date): Promise<ResultadoEncolar> {
+    try {
+      return await this.motor.encolar(fila.id, turno.id, turno.tipoAtencion, fila.parametros.maxPreferencialesSeguidos);
+    } catch {
+      turno.cancelar('ERROR_ENCOLADO', null, ahora);
+      await this.turnos.actualizar(turno);
+      await publicarEventos(turno, this.eventos, this.ids);
+      throw new ServicioNoDisponibleError('No se pudo encolar el turno; intente de nuevo');
+    }
   }
 
   /**

@@ -37,13 +37,17 @@ export class PoliticaContrasena {
     { tieneMfa }: OpcionesPolitica,
     comunes: ReadonlySet<string> = CONTRASENAS_COMUNES,
   ): string[] {
-    const errores: string[] = [];
-    const minimo = tieneMfa ? MINIMO_CON_MFA : MINIMO_SIN_MFA;
     const longitud = [...clave].length; // cuenta caracteres, no bytes
-    if (longitud < minimo) errores.push(`Debe tener al menos ${minimo} caracteres`);
-    if (longitud > MAXIMO) errores.push(`No puede tener más de ${MAXIMO} caracteres`);
+    const errores = erroresDeLongitud(longitud, tieneMfa ? MINIMO_CON_MFA : MINIMO_SIN_MFA);
     if (comunes.has(clave.toLowerCase())) errores.push('Es una contraseña común; elija otra');
     if (longitud > 0 && /^(.)\1*$/u.test(clave)) errores.push('No puede ser un solo carácter repetido');
     return errores;
   }
+}
+
+function erroresDeLongitud(longitud: number, minimo: number): string[] {
+  const errores: string[] = [];
+  if (longitud < minimo) errores.push(`Debe tener al menos ${minimo} caracteres`);
+  if (longitud > MAXIMO) errores.push(`No puede tener más de ${MAXIMO} caracteres`);
+  return errores;
 }

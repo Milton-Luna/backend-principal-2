@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { createHash, randomBytes } from 'node:crypto';
-import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose';
+import { createRemoteJWKSet, type JWTPayload, jwtVerify, type JWTVerifyGetKey } from 'jose';
 import { NoAutenticadoError, ServicioNoDisponibleError } from '../../../../compartido/application/errores-aplicacion';
 import { leerConfig, TIEMPO_LIMITE_SERVICIOS_MS } from '../../../../compartido/infrastructure/config';
 import type {
@@ -57,45 +57,24 @@ export class GoogleOidcAdapter implements IdentityProviderPort {
     const { clientId, clientSecret, redireccion } = this.configuracion(proveedor);
     const { token_endpoint, jwks_uri } = await this.descubrir();
 
-    const respuesta = await fetch(token_endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'authorization_code',
-        code: codigo,
-        redirect_uri: redireccion,
-        client_id: clientId,
-        client_secret: clientSecret,
-        code_verifier: verificadorPkce,
-      }),
-      signal: AbortSignal.timeout(5000),
-    }).catch(() => {
-      throw new ServicioNoDisponibleError('Google no respondió. Intenta de nuevo');
+    const idToken = await pedirIdToken(token_endpoint, {
+      grant_type: 'authorization_code',
+      code: codigo,
+      redirect_uri: redireccion,
+      client_id: clientId,
+      client_secret: clientSecret,
+      code_verifier: verificadorPkce,
     });
-    const cuerpo = (await respuesta.json().catch(() => ({}))) as { id_token?: string; error?: string };
-    if (!respuesta.ok || !cuerpo.id_token) {
-      throw new NoAutenticadoError('OIDC_FALLIDO', `Google rechazó el inicio de sesión (${cuerpo.error ?? respuesta.status})`);
-    }
 
     this.llaves ??= createRemoteJWKSet(new URL(jwks_uri));
-    const { payload } = await jwtVerify(cuerpo.id_token, this.llaves, {
+    const { payload } = await jwtVerify(idToken, this.llaves, {
       issuer: EMISORES,
       audience: clientId,
       clockTolerance: 60,
     }).catch(() => {
       throw new NoAutenticadoError('ID_TOKEN_INVALIDO', 'El token de Google no es válido');
     });
-    if (payload.nonce !== nonce) throw new NoAutenticadoError('ID_TOKEN_INVALIDO', 'El token de Google no corresponde a este inicio');
-    if (typeof payload.sub !== 'string' || typeof payload.email !== 'string') {
-      throw new NoAutenticadoError('ID_TOKEN_INVALIDO', 'Google no entregó el correo de la cuenta');
-    }
-    return {
-      proveedor,
-      sujeto: payload.sub,
-      email: payload.email,
-      emailVerificado: payload.email_verified === true,
-      nombre: typeof payload.name === 'string' ? payload.name : '',
-    };
+    return identidadDelToken(proveedor, payload, nonce);
   }
 
   private configuracion(proveedor: ProveedorOidc) {
@@ -118,4 +97,36 @@ export class GoogleOidcAdapter implements IdentityProviderPort {
       throw new ServicioNoDisponibleError('No se pudo contactar a Google. Revisa la conexión a internet');
     }
   }
+}
+
+/** Cambia el código de autorización por el id_token en el endpoint de Google. */
+async function pedirIdToken(endpoint: string, formulario: Record<string, string>): Promise<string> {
+  const respuesta = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(formulario),
+    signal: AbortSignal.timeout(5000),
+  }).catch(() => {
+    throw new ServicioNoDisponibleError('Google no respondió. Intenta de nuevo');
+  });
+  const cuerpo = (await respuesta.json().catch(() => ({}))) as { id_token?: string; error?: string };
+  if (!respuesta.ok || !cuerpo.id_token) {
+    throw new NoAutenticadoError('OIDC_FALLIDO', `Google rechazó el inicio de sesión (${cuerpo.error ?? respuesta.status})`);
+  }
+  return cuerpo.id_token;
+}
+
+/** El token ya tiene la firma verificada: falta que sea de este inicio y que traiga el correo. */
+function identidadDelToken(proveedor: ProveedorOidc, payload: JWTPayload, nonce: string): IdentidadExterna {
+  if (payload.nonce !== nonce) throw new NoAutenticadoError('ID_TOKEN_INVALIDO', 'El token de Google no corresponde a este inicio');
+  if (typeof payload.sub !== 'string' || typeof payload.email !== 'string') {
+    throw new NoAutenticadoError('ID_TOKEN_INVALIDO', 'Google no entregó el correo de la cuenta');
+  }
+  return {
+    proveedor,
+    sujeto: payload.sub,
+    email: payload.email,
+    emailVerificado: payload.email_verified === true,
+    nombre: typeof payload.name === 'string' ? payload.name : '',
+  };
 }

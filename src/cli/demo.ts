@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import { parseArgs } from 'node:util';
-import { Module } from '@nestjs/common';
+import { type INestApplicationContext, Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { Db } from 'mongodb';
 import type { Pool } from 'pg';
@@ -12,6 +12,7 @@ import { CATALOGO, JORNADAS, type CatalogoPort, type JornadasPort } from '../tur
 import { TURNO_REPOSITORY, type TurnoRepository } from '../turnos/application/ports/out/turno.repository';
 import { TurnosModule } from '../turnos/turnos.module';
 import { asignarCorreoDemo, generarCuentas, sinBom } from './demo-cuentas';
+import { cargarEntorno } from './cargar-entorno';
 import { limpiarDemo } from './demo-limpieza';
 import { dejarPendientes, importarHistorial, type EntradaPendientes } from './demo-turnos';
 
@@ -33,7 +34,18 @@ async function leerPendientes(): Promise<EntradaPendientes> {
   return JSON.parse(sinBom(entrada)) as EntradaPendientes;
 }
 
-async function main() {
+const ACCIONES = ['cuentas', 'importar', 'pendientes', 'activar-usuario', 'limpiar'] as const;
+type Accion = (typeof ACCIONES)[number];
+
+interface Valores {
+  semilla: string;
+  lote: string;
+  id?: string;
+  correo?: string;
+}
+
+/** Lee la acción y sus opciones; null si se pidió la ayuda. */
+function leerOrden(): { accion: Accion; valores: Valores } | null {
   const { positionals, values } = parseArgs({
     options: {
       semilla: { type: 'string', default: '7' },
@@ -42,21 +54,60 @@ async function main() {
     },
     allowPositionals: true,
   });
-  if (values.help) {
+  if (values.help) return null;
+  const [accion] = positionals;
+  if (positionals.length !== 1 || !esAccion(accion)) throw new Error(AYUDA);
+  return { accion, valores: values };
+}
+
+function esAccion(valor: string): valor is Accion {
+  return (ACCIONES as readonly string[]).includes(valor);
+}
+
+function esSemillaValida(texto: string): boolean {
+  const semilla = Number(texto);
+  return /^-?[0-9]+$/.test(texto) && Number.isInteger(semilla) && semilla >= -2_147_483_648 && semilla <= 2_147_483_647;
+}
+
+/** Lo que exige cada acción a sus opciones: el mensaje de error, o null si están bien. */
+const VALIDACIONES: Partial<Record<Accion, (v: Valores) => string | null>> = {
+  cuentas: (v) => (esSemillaValida(v.semilla) ? null : 'La semilla debe ser un entero de 32 bits.'),
+  pendientes: (v) => (/^[A-Za-z0-9_-]{1,64}$/.test(v.lote) ? null : 'Identificador de lote inválido.'),
+  'activar-usuario': (v) => (v.id && v.correo ? null : 'Indica --id y --correo.'),
+};
+
+function validarOpciones(accion: Accion, valores: Valores): void {
+  const error = VALIDACIONES[accion]?.(valores);
+  if (error) throw new Error(error);
+}
+
+async function ejecutar(app: INestApplicationContext, accion: Accion, valores: Valores): Promise<unknown> {
+  const pool = app.get<Pool>(PG_POOL);
+  if (accion === 'activar-usuario') return asignarCorreoDemo(pool, valores.id!, valores.correo!);
+  const db = app.get<Db>(MONGO_DB);
+  switch (accion) {
+    case 'limpiar':
+      return limpiarDemo(pool, db, app.get<MotorFilasPort>(MOTOR_FILAS));
+    case 'cuentas':
+      return generarCuentas(pool, app.get<CatalogoPort>(CATALOGO), Number(valores.semilla));
+    case 'importar':
+      return importarHistorial(pool, db, process.stdin);
+    default:
+      return dejarPendientes(pool, db, app.get<CatalogoPort>(CATALOGO), app.get<JornadasPort>(JORNADAS),
+        app.get<TurnoRepository>(TURNO_REPOSITORY), app.get<SolicitarTurnoUseCase>(SOLICITAR_TURNO),
+        await leerPendientes(), valores.lote);
+  }
+}
+
+async function main() {
+  const orden = leerOrden();
+  if (!orden) {
     console.log(AYUDA);
     return;
   }
-  const [accion] = positionals;
-  if (positionals.length !== 1 || !['cuentas', 'importar', 'pendientes', 'activar-usuario', 'limpiar'].includes(accion)) {
-    throw new Error(AYUDA);
-  }
-  const semilla = Number(values.semilla);
-  if (accion === 'cuentas' && (!/^-?[0-9]+$/.test(values.semilla) || !Number.isInteger(semilla) ||
-      semilla < -2_147_483_648 || semilla > 2_147_483_647)) throw new Error('La semilla debe ser un entero de 32 bits.');
-  if (accion === 'pendientes' && !/^[A-Za-z0-9_-]{1,64}$/.test(values.lote)) throw new Error('Identificador de lote inválido.');
-  if (accion === 'activar-usuario' && (!values.id || !values.correo)) throw new Error('Indica --id y --correo.');
+  validarOpciones(orden.accion, orden.valores);
 
-  try { process.loadEnvFile(); } catch { /* El contenedor ya proporciona el entorno. */ }
+  cargarEntorno();
   // Igual que token:dev y codigo-totp: los datos ficticios nunca se generan en producción.
   if (process.env.NODE_ENV === 'production') throw new Error('No disponible en producción (use -e NODE_ENV=development).');
   // El servidor HTTP sigue siendo el único dueño de las tareas periódicas del turnero.
@@ -64,27 +115,7 @@ async function main() {
   process.env.CIERRE_INTERVALO_SEG = '0';
   const app = await NestFactory.createApplicationContext(DemoCliModule, { logger: false, abortOnError: false });
   try {
-    const pool = app.get<Pool>(PG_POOL);
-    if (accion === 'activar-usuario') {
-      console.log(JSON.stringify(await asignarCorreoDemo(pool, values.id!, values.correo!)));
-      return;
-    }
-    const db = app.get<Db>(MONGO_DB);
-    if (accion === 'limpiar') {
-      console.log(JSON.stringify(await limpiarDemo(pool, db, app.get<MotorFilasPort>(MOTOR_FILAS))));
-      return;
-    }
-    if (accion === 'cuentas') {
-      console.log(JSON.stringify(await generarCuentas(pool, app.get<CatalogoPort>(CATALOGO), semilla)));
-      return;
-    }
-    if (accion === 'importar') {
-      console.log(JSON.stringify(await importarHistorial(pool, db, process.stdin)));
-      return;
-    }
-    console.log(JSON.stringify(await dejarPendientes(pool, db, app.get<CatalogoPort>(CATALOGO), app.get<JornadasPort>(JORNADAS),
-      app.get<TurnoRepository>(TURNO_REPOSITORY), app.get<SolicitarTurnoUseCase>(SOLICITAR_TURNO),
-      await leerPendientes(), values.lote)));
+    console.log(JSON.stringify(await ejecutar(app, orden.accion, orden.valores)));
   } finally {
     await app.close();
   }

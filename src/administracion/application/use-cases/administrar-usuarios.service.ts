@@ -40,6 +40,30 @@ function aFicha(c: CuentaUsuario): FichaUsuario {
   };
 }
 
+/** Agencias cuyos usuarios puede listar el actor; undefined son todas (superadministrador). */
+function agenciasVisibles(actor: Principal, agenciaId: string | undefined): string[] | undefined {
+  if (Politica.esSuperadmin(actor)) return agenciaId ? [agenciaId] : undefined;
+  const propias = Politica.agenciasAdministradas(actor);
+  if (propias.length === 0) throw new PermisoDenegadoError('FUERA_DE_AMBITO', 'No administras ninguna agencia');
+  if (agenciaId && !propias.includes(agenciaId)) {
+    throw new PermisoDenegadoError('FUERA_DE_AMBITO', 'Solo puedes ver los usuarios de tu agencia');
+  }
+  return agenciaId ? [agenciaId] : propias;
+}
+
+function exigirDocumentoCompleto(cambios: CambiosAdministrativos): void {
+  if ((cambios.tipoDocumento === undefined) !== (cambios.numeroDocumento === undefined)) {
+    throw new ReglaNegocioError('DOCUMENTO_INCOMPLETO', 'Envía el tipo y el número de documento juntos');
+  }
+}
+
+/** La auditoría distingue activar y desactivar de una edición común. */
+function accionDeActualizacion(estabaActivo: boolean, activo: boolean | undefined) {
+  if (activo === false && estabaActivo) return 'USUARIO_DESACTIVADO';
+  if (activo === true && !estabaActivo) return 'USUARIO_ACTIVADO';
+  return 'USUARIO_ACTUALIZADO';
+}
+
 /**
  * Administración de usuarios (RF-18, CU-05, CU-06). El superadministrador gestiona a todos; el
  * administrador de agencia, solo a los funcionarios de su agencia. Todo cambio y todo intento
@@ -54,17 +78,7 @@ export class AdministrarUsuariosService implements AdministrarUsuariosUseCase {
   ) {}
 
   async listar(actor: Principal, f: FiltroAdministracion) {
-    let agencias: string[] | undefined;
-    if (Politica.esSuperadmin(actor)) {
-      agencias = f.agenciaId ? [f.agenciaId] : undefined;
-    } else {
-      const propias = Politica.agenciasAdministradas(actor);
-      if (propias.length === 0) throw new PermisoDenegadoError('FUERA_DE_AMBITO', 'No administras ninguna agencia');
-      if (f.agenciaId && !propias.includes(f.agenciaId)) {
-        throw new PermisoDenegadoError('FUERA_DE_AMBITO', 'Solo puedes ver los usuarios de tu agencia');
-      }
-      agencias = f.agenciaId ? [f.agenciaId] : propias;
-    }
+    const agencias = agenciasVisibles(actor, f.agenciaId);
     const { pagina, tamano } = resolverPagina(f);
     const { elementos, total } = await this.usuarios.listar({ ...f, pagina, tamano, texto: f.texto?.trim() || undefined, agencias });
     return { elementos: elementos.map(aFicha), ...metadatosPagina({ pagina, tamano }, total) };
@@ -103,10 +117,9 @@ export class AdministrarUsuariosService implements AdministrarUsuariosUseCase {
     if (!Politica.puedeGestionar(actor, cuenta.roles)) {
       await this.negar(actor, 'USUARIO_ACTUALIZADO', id, ip);
     }
-    if ((cambios.tipoDocumento === undefined) !== (cambios.numeroDocumento === undefined)) {
-      throw new ReglaNegocioError('DOCUMENTO_INCOMPLETO', 'Envía el tipo y el número de documento juntos');
-    }
-    if (cambios.activo === false) {
+    exigirDocumentoCompleto(cambios);
+    const desactiva = cambios.activo === false;
+    if (desactiva) {
       Politica.impedirAutoBloqueo(actor, id, 'DESACTIVAR');
       await this.impedirQuedarSinSuperadmin(cuenta);
     }
@@ -117,14 +130,9 @@ export class AdministrarUsuariosService implements AdministrarUsuariosUseCase {
       fechaNacimiento: cambios.fechaNacimiento,
       activo: cambios.activo,
     });
-    if (cambios.activo === false) await this.sesiones.cerrarTodas(id);
+    if (desactiva) await this.sesiones.cerrarTodas(id);
 
-    const accion =
-      cambios.activo === false && cuenta.activo
-        ? 'USUARIO_DESACTIVADO'
-        : cambios.activo === true && !cuenta.activo
-          ? 'USUARIO_ACTIVADO'
-          : 'USUARIO_ACTUALIZADO';
+    const accion = accionDeActualizacion(cuenta.activo, cambios.activo);
     await this.auditar(actor, accion, id, this.ambitoDe(actor, cuenta), { campos: Object.keys(cambios) }, ip);
     return this.obtener(actor, id);
   }

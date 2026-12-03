@@ -9,6 +9,7 @@ import { randomBytes } from 'node:crypto';
 import { Pool } from 'pg';
 import { leerConfig } from '../compartido/infrastructure/config';
 import { Argon2PasswordAdapter } from '../identidad/infrastructure/out/argon2-password.adapter';
+import { cargarEntorno } from './cargar-entorno';
 
 const AGENCIA_MOCOA = 'a0000000-0000-4000-8000-000000000001';
 
@@ -20,11 +21,7 @@ const USUARIOS = [
 ] as const;
 
 async function main(): Promise<void> {
-  try {
-    process.loadEnvFile();
-  } catch {
-    /* sin .env */
-  }
+  cargarEntorno();
   if (process.env.NODE_ENV === 'production') throw new Error('No se siembran datos de demostración en producción');
 
   const hasher = new Argon2PasswordAdapter();

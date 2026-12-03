@@ -185,12 +185,24 @@ export async function generarCuentas(pool: Pool, catalogo: CatalogoPort, semilla
   return manifiesto;
 }
 
-export async function asignarCorreoDemo(pool: Pool, identificador: string, correoNuevo: string): Promise<{ id: string; correo: string }> {
+/** Una cuenta demo se elige por su UUID o por su correo ficticio. */
+function selectorDemo(identificador: string): { idDemo: string | null; alias: string | null } {
   const selector = normalizarCorreo(identificador);
-  const idDemo = isUUID(selector) ? selector : null;
-  const alias = selector.endsWith(DOMINIO_DEMO) && isEmail(selector) ? selector : null;
+  return {
+    idDemo: isUUID(selector) ? selector : null,
+    alias: selector.endsWith(DOMINIO_DEMO) && isEmail(selector) ? selector : null,
+  };
+}
+
+/** El correo de acceso debe ser real: válido, de longitud permitida y fuera del dominio ficticio. */
+function correoDeAccesoValido(correo: string): boolean {
+  return isEmail(correo) && correo.length <= 254 && !correo.endsWith(DOMINIO_DEMO);
+}
+
+export async function asignarCorreoDemo(pool: Pool, identificador: string, correoNuevo: string): Promise<{ id: string; correo: string }> {
+  const { idDemo, alias } = selectorDemo(identificador);
   const correo = normalizarCorreo(correoNuevo);
-  if ((!idDemo && !alias) || !isEmail(correo) || correo.length > 254 || correo.endsWith(DOMINIO_DEMO)) {
+  if ((!idDemo && !alias) || !correoDeAccesoValido(correo)) {
     throw new Error('Indica el UUID o el correo ficticio de una cuenta demo y un correo válido de acceso.');
   }
   return enTransaccion(pool, async (cliente) => {

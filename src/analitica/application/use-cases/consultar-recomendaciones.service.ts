@@ -3,6 +3,7 @@ import type { CachePort } from '../../../compartido/application/ports/cache.port
 import { NoEncontradoError, ReglaNegocioError } from '../../../compartido/domain/errores';
 import { fechaLocal, franjaDe } from '../../../compartido/domain/tiempo';
 import type { CatalogoPort, RelojPort } from '../../../turnos/application/ports/out/otros.ports';
+import type { Fila } from '../../../turnos/domain/fila';
 import type {
   ConsultarRecomendacionesUseCase,
   FranjaRecomendada,
@@ -21,6 +22,25 @@ function sumarMediaHora(franja: string): string {
   const [h, m] = franja.split(':').map(Number);
   const total = h * 60 + m + 30;
   return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+}
+
+function exigirFechaCercana(fecha: string, hoy: string): void {
+  const dias = Math.round((Date.parse(fecha) - Date.parse(hoy)) / DIA_MS);
+  if (dias < 0 || dias > DIAS_MAXIMOS) {
+    throw new ReglaNegocioError('FECHA_FUERA_DE_RANGO', `Se recomienda para hoy y los próximos ${DIAS_MAXIMOS} días`);
+  }
+}
+
+/** Lo guardado en caché puede tener hasta 15 min: se quitan las franjas que ya pasaron o están fuera del horario. */
+function ajustar(
+  recomendacion: RecomendacionAnalitica | null,
+  desde: string,
+  horario: Fila['horario'],
+): Pick<RecomendacionHorario, 'tipoDia' | 'franjas'> {
+  const franjas: FranjaRecomendada[] = (recomendacion?.franjas ?? [])
+    .filter((f) => f.franja >= desde && f.franja >= horario.apertura && f.franja < horario.cierre)
+    .map((f) => ({ desde: f.franja, hasta: sumarMediaHora(f.franja), esperaMedianaMin: f.esperaMedianaMin, turnos: f.turnos }));
+  return { tipoDia: recomendacion?.tipoDia ?? null, franjas };
 }
 
 /**
@@ -43,10 +63,7 @@ export class ConsultarRecomendacionesService implements ConsultarRecomendaciones
     const ahora = this.reloj.ahora();
     const hoy = fechaLocal(ahora);
     const fecha = cmd.fecha ?? hoy;
-    const dias = Math.round((Date.parse(fecha) - Date.parse(hoy)) / DIA_MS);
-    if (dias < 0 || dias > DIAS_MAXIMOS) {
-      throw new ReglaNegocioError('FECHA_FUERA_DE_RANGO', `Se recomienda para hoy y los próximos ${DIAS_MAXIMOS} días`);
-    }
+    exigirFechaCercana(fecha, hoy);
 
     const base = { agenciaId: fila.agenciaId, servicioId: fila.servicioId, fecha, horario: fila.horario };
     let recomendacion: RecomendacionAnalitica | null;
@@ -57,12 +74,8 @@ export class ConsultarRecomendacionesService implements ConsultarRecomendaciones
       throw error;
     }
 
-    // Lo guardado en caché puede tener hasta 15 min: se quitan las franjas que ya pasaron.
     const desde = fecha === hoy ? franjaDe(ahora) : '00:00';
-    const franjas: FranjaRecomendada[] = (recomendacion?.franjas ?? [])
-      .filter((f) => f.franja >= desde && f.franja >= fila.horario.apertura && f.franja < fila.horario.cierre)
-      .map((f) => ({ desde: f.franja, hasta: sumarMediaHora(f.franja), esperaMedianaMin: f.esperaMedianaMin, turnos: f.turnos }));
-    return { ...base, tipoDia: recomendacion?.tipoDia ?? null, disponible: true, franjas };
+    return { ...base, disponible: true, ...ajustar(recomendacion, desde, fila.horario) };
   }
 
   /** Cache-aside: una caída de Redis solo hace más lenta la consulta (el adaptador la tolera). */

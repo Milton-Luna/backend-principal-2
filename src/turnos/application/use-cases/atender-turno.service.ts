@@ -1,5 +1,6 @@
 import { ConflictoError, NoEncontradoError, PermisoDenegadoError, ReglaNegocioError } from '../../../compartido/domain/errores';
 import { Principal, puedeOperarFila } from '../../../compartido/domain/principal';
+import type { Turno } from '../../domain/turno';
 import { motivoDeVencimiento } from '../../domain/vencimientos';
 import type {
   AtenderTurnoComando,
@@ -25,13 +26,38 @@ export class AtenderTurnoService implements AtenderTurnoUseCase {
   ) {}
 
   async ejecutar(comando: AtenderTurnoComando, reintentos = 3): Promise<ResumenTurno> {
+    const turno = await this.turnoDeSuFila(comando);
+    await this.aplicar(turno, comando);
+    try {
+      await this.turnos.actualizar(turno);
+    } catch (error) {
+      // El turno cambió en ese instante (por ejemplo, el asociado confirmó): se relee y se decide otra vez.
+      if (esCambioSimultaneo(error) && reintentos > 0) return this.ejecutar(comando, reintentos - 1);
+      throw error;
+    }
+    if (vuelveAFilaGeneral(comando)) {
+      // Encolar es idempotente. Se repite porque, mientras se guardaba, otro llamado pudo sacarlo
+      // y saltarlo: todavía figuraba como Llamado.
+      await this.motor.encolar(turno.filaId, turno.id, 'GENERAL', 1).catch(() => undefined);
+    }
+    await publicarEventos(turno, this.eventos, this.ids);
+    const resumen = resumir(turno, null);
+    await this.notificador.turnoActualizado(turno.asociadoId, resumen);
+    await this.notificador.filaActualizada(turno.filaId);
+    return resumen;
+  }
+
+  /** RN-14: solo los funcionarios de esa agencia y servicio atienden el turno. */
+  private async turnoDeSuFila(comando: AtenderTurnoComando): Promise<Turno> {
     const turno = await this.turnos.obtener(comando.turnoId);
     if (!turno) throw new NoEncontradoError('TURNO_NO_EXISTE', 'No existe ese turno');
-    // RN-14: solo los funcionarios de esa agencia y servicio atienden el turno.
     if (!puedeOperarFila(comando.funcionario, turno.agenciaId, turno.servicioId)) {
       throw new PermisoDenegadoError('FILA_FUERA_DE_AMBITO', 'El turno es de otra agencia o servicio');
     }
+    return turno;
+  }
 
+  private async aplicar(turno: Turno, comando: AtenderTurnoComando): Promise<void> {
     const ahora = this.reloj.ahora();
     const funcionarioId = comando.funcionario.id;
     switch (comando.accion) {
@@ -45,32 +71,17 @@ export class AtenderTurnoService implements AtenderTurnoUseCase {
         turno.marcarAusente('NO_SE_PRESENTO', funcionarioId, ahora);
         break;
       case 'VERIFICAR_PREFERENCIAL':
-        turno.verificarPreferencial(funcionarioId, comando.cumplePreferencial ?? false, ahora);
-        if (comando.cumplePreferencial === false) {
-          // RN-07: vuelve a la fila general con su número original.
-          await this.motor.encolar(turno.filaId, turno.id, 'GENERAL', 1);
-        }
+        turno.verificarPreferencial(funcionarioId, comando.cumplePreferencial === true, ahora);
+        // RN-07: vuelve a la fila general con su número original.
+        if (vuelveAFilaGeneral(comando)) await this.motor.encolar(turno.filaId, turno.id, 'GENERAL', 1);
         break;
     }
-
-    try {
-      await this.turnos.actualizar(turno);
-    } catch (error) {
-      // El turno cambió en ese instante (por ejemplo, el asociado confirmó): se relee y se decide otra vez.
-      if (esCambioSimultaneo(error) && reintentos > 0) return this.ejecutar(comando, reintentos - 1);
-      throw error;
-    }
-    if (comando.accion === 'VERIFICAR_PREFERENCIAL' && comando.cumplePreferencial === false) {
-      // Encolar es idempotente. Se repite porque, mientras se guardaba, otro llamado pudo sacarlo
-      // y saltarlo: todavía figuraba como Llamado.
-      await this.motor.encolar(turno.filaId, turno.id, 'GENERAL', 1).catch(() => undefined);
-    }
-    await publicarEventos(turno, this.eventos, this.ids);
-    const resumen = resumir(turno, null);
-    await this.notificador.turnoActualizado(turno.asociadoId, resumen);
-    await this.notificador.filaActualizada(turno.filaId);
-    return resumen;
   }
+}
+
+/** RN-07: la condición preferencial no se comprobó en la ventanilla. */
+function vuelveAFilaGeneral(comando: AtenderTurnoComando): boolean {
+  return comando.accion === 'VERIFICAR_PREFERENCIAL' && comando.cumplePreferencial === false;
 }
 
 /** CU-03: el asociado confirma su presencia cuando el turno está próximo (RN-10). */
@@ -85,16 +96,9 @@ export class ConfirmarPresenciaService implements ConfirmarPresenciaUseCase {
   ) {}
 
   async ejecutar(turnoId: string, asociado: Principal, reintentos = 3): Promise<ResumenTurno> {
-    const turno = await this.turnos.obtener(turnoId);
-    if (!turno || !turno.perteneceA(asociado.id)) {
-      throw new NoEncontradoError('TURNO_NO_EXISTE', 'No existe ese turno');
-    }
+    const turno = await this.turnoPropio(turnoId, asociado);
     const ahora = this.reloj.ahora();
-    const fila = await this.catalogo.obtenerFila(turno.agenciaId, turno.servicioId);
-    // La misma regla de la revisión periódica: el plazo no se alarga porque ella aún no haya pasado.
-    if (fila && motivoDeVencimiento(turno.instantanea(), fila, ahora) === 'SIN_CONFIRMAR') {
-      throw new ReglaNegocioError('PLAZO_CONFIRMACION_VENCIDO', 'El plazo para confirmar este turno ya venció');
-    }
+    await this.exigirPlazo(turno, ahora);
     if (turno.confirmarPresencia(ahora)) {
       try {
         await this.turnos.actualizar(turno);
@@ -108,5 +112,22 @@ export class ConfirmarPresenciaService implements ConfirmarPresenciaUseCase {
     const resumen = resumir(turno, null);
     await this.notificador.turnoActualizado(turno.asociadoId, resumen);
     return resumen;
+  }
+
+  /** RN-14: un turno ajeno se trata como inexistente. */
+  private async turnoPropio(turnoId: string, asociado: Principal): Promise<Turno> {
+    const turno = await this.turnos.obtener(turnoId);
+    if (!turno || !turno.perteneceA(asociado.id)) {
+      throw new NoEncontradoError('TURNO_NO_EXISTE', 'No existe ese turno');
+    }
+    return turno;
+  }
+
+  /** La misma regla de la revisión periódica: el plazo no se alarga porque ella aún no haya pasado. */
+  private async exigirPlazo(turno: Turno, ahora: Date): Promise<void> {
+    const fila = await this.catalogo.obtenerFila(turno.agenciaId, turno.servicioId);
+    if (fila && motivoDeVencimiento(turno.instantanea(), fila, ahora) === 'SIN_CONFIRMAR') {
+      throw new ReglaNegocioError('PLAZO_CONFIRMACION_VENCIDO', 'El plazo para confirmar este turno ya venció');
+    }
   }
 }

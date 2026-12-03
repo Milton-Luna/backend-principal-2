@@ -1,6 +1,29 @@
 import { PermisoDenegadoError, ReglaNegocioError } from '../../compartido/domain/errores';
 import type { AsignacionRol, Principal } from '../../compartido/domain/principal';
 
+interface ReglaAmbito {
+  conAgencia: boolean;
+  servicioOpcional: boolean;
+  mensaje: string;
+}
+
+/** Ámbito que lleva cada rol. El funcionario puede quedar en un servicio o en toda la agencia. */
+const AMBITO_POR_ROL: Partial<Record<string, ReglaAmbito>> = {
+  ADMIN_AGENCIA: {
+    conAgencia: true,
+    servicioOpcional: false,
+    mensaje: 'El rol ADMIN_AGENCIA necesita una agencia y no lleva servicio',
+  },
+  FUNCIONARIO: { conAgencia: true, servicioOpcional: true, mensaje: 'El rol FUNCIONARIO necesita una agencia' },
+};
+
+/** SUPERADMIN, ASOCIADO y cualquier otro valor: sin agencia ni servicio. */
+function reglaDeAmbito(rol: string): ReglaAmbito {
+  return (
+    AMBITO_POR_ROL[rol] ?? { conAgencia: false, servicioOpcional: false, mensaje: `El rol ${rol} no lleva agencia ni servicio` }
+  );
+}
+
 /**
  * Quién puede administrar a quién (RF-18, CU-05, CU-06, RN-15).
  * - El superadministrador gestiona a todos y asigna cualquier rol.
@@ -11,20 +34,9 @@ import type { AsignacionRol, Principal } from '../../compartido/domain/principal
 export class PoliticaAdministracion {
   /** Valida que la asignación tenga el ámbito correcto para su rol (lo repite un CHECK en SQL). */
   static validarAmbito(a: AsignacionRol): void {
-    const conAgencia = Boolean(a.agenciaId);
-    const conServicio = Boolean(a.servicioId);
-    const valido =
-      ((a.rol === 'SUPERADMIN' || a.rol === 'ASOCIADO') && !conAgencia && !conServicio) ||
-      (a.rol === 'ADMIN_AGENCIA' && conAgencia && !conServicio) ||
-      (a.rol === 'FUNCIONARIO' && conAgencia);
-    if (!valido) {
-      throw new ReglaNegocioError(
-        'AMBITO_INVALIDO',
-        a.rol === 'ADMIN_AGENCIA' || a.rol === 'FUNCIONARIO'
-          ? `El rol ${a.rol} necesita una agencia${a.rol === 'ADMIN_AGENCIA' ? ' y no lleva servicio' : ''}`
-          : `El rol ${a.rol} no lleva agencia ni servicio`,
-      );
-    }
+    const regla = reglaDeAmbito(a.rol);
+    const valido = Boolean(a.agenciaId) === regla.conAgencia && (regla.servicioOpcional || !a.servicioId);
+    if (!valido) throw new ReglaNegocioError('AMBITO_INVALIDO', regla.mensaje);
   }
 
   static esSuperadmin(actor: Principal): boolean {

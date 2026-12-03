@@ -51,38 +51,44 @@ export class RevisarVencimientosService implements RevisarVencimientosUseCase {
     resultado.ejecutada = true;
     try {
       const ahora = this.reloj.ahora();
-      const hoy = fechaLocal(ahora);
-      const activos = (
-        await this.turnos.buscarHastaDiaPorEstado(hoy, [
-          EstadoTurno.EN_ESPERA,
-          EstadoTurno.PROXIMO,
-          EstadoTurno.LLAMADO,
-          EstadoTurno.EN_ATENCION,
-        ])
-      ).filter((t) => t.fecha === hoy || t.estado === EstadoTurno.LLAMADO || t.estado === EstadoTurno.EN_ATENCION);
       const filasTocadas = new Set<string>();
       const filas = new Map<string, Fila | null>();
-      for (const turno of activos) {
+      for (const turno of await this.activosARevisar(ahora)) {
         resultado.revisados += 1;
         if (!filas.has(turno.filaId)) filas.set(turno.filaId, await this.catalogo.obtenerFila(turno.agenciaId, turno.servicioId));
         const fila = filas.get(turno.filaId);
-        if (!fila) continue;
-        try {
-          const cambio = await this.revisar(turno, fila, ahora);
-          if (cambio) {
-            resultado[cambio] += 1;
-            filasTocadas.add(turno.filaId);
-          }
-        } catch (error) {
-          if (error instanceof ConflictoError) resultado.conflictos += 1;
-          else resultado.errores += 1;
-        }
+        if (fila && (await this.revisarContando(turno, fila, ahora, resultado))) filasTocadas.add(turno.filaId);
       }
       // Un aviso por fila, no uno por turno: las pantallas vuelven a consultar su posición.
       await Promise.allSettled([...filasTocadas].map((filaId) => this.notificador.filaActualizada(filaId)));
       return resultado;
     } finally {
       await this.cerrojo.soltar(CERROJO_VENCIMIENTOS);
+    }
+  }
+
+  /** Llamado y En atención, de cualquier día; En espera y Próximo, solo de hoy. */
+  private async activosARevisar(ahora: Date): Promise<Turno[]> {
+    const hoy = fechaLocal(ahora);
+    const activos = await this.turnos.buscarHastaDiaPorEstado(hoy, [
+      EstadoTurno.EN_ESPERA,
+      EstadoTurno.PROXIMO,
+      EstadoTurno.LLAMADO,
+      EstadoTurno.EN_ATENCION,
+    ]);
+    return activos.filter((t) => t.fecha === hoy || t.estado === EstadoTurno.LLAMADO || t.estado === EstadoTurno.EN_ATENCION);
+  }
+
+  /** Revisa un turno y suma el resultado; true si cambió. Un fallo no detiene a los demás. */
+  private async revisarContando(turno: Turno, fila: Fila, ahora: Date, resultado: ResultadoRevision): Promise<boolean> {
+    try {
+      const cambio = await this.revisar(turno, fila, ahora);
+      if (cambio) resultado[cambio] += 1;
+      return cambio !== null;
+    } catch (error) {
+      if (error instanceof ConflictoError) resultado.conflictos += 1;
+      else resultado.errores += 1;
+      return false;
     }
   }
 
