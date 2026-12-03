@@ -33,6 +33,23 @@ interface Traduccion {
   detalle: string;
 }
 
+interface ErrorConCodigo {
+  codigo: string;
+  message: string;
+}
+
+/** Cada error propio con su estado HTTP; el código estable lo trae el error. */
+const ESTADO_POR_ERROR: [new (...args: never[]) => ErrorConCodigo, number][] = [
+  [DatosInvalidosError, 400],
+  [ConflictoError, 409],
+  [ReglaNegocioError, 422],
+  [NoEncontradoError, 404],
+  [PermisoDenegadoError, 403],
+  [NoAutenticadoError, 401],
+  [DemasiadosIntentosError, 429],
+  [ServicioNoDisponibleError, 503],
+];
+
 /** Traduce cualquier error a Problem Details (RFC 9457) con un código estable. */
 @Catch()
 export class ProblemDetailsFilter implements ExceptionFilter {
@@ -65,29 +82,26 @@ export class ProblemDetailsFilter implements ExceptionFilter {
   }
 
   private traducir(error: unknown): Traduccion {
-    if (error instanceof HttpException) {
-      const status = error.getStatus();
-      const cuerpo = error.getResponse();
-      const mensaje =
-        typeof cuerpo === 'string' ? cuerpo : (cuerpo as { message?: string | string[] }).message ?? error.message;
-      return {
-        status,
-        codigo: status === 400 ? 'DATOS_INVALIDOS' : `HTTP_${status}`,
-        detalle: Array.isArray(mensaje) ? mensaje.join('; ') : mensaje,
-      };
-    }
-    if (error instanceof DatosInvalidosError) return { status: 400, codigo: error.codigo, detalle: error.message };
-    if (error instanceof ConflictoError) return { status: 409, codigo: error.codigo, detalle: error.message };
-    if (error instanceof ReglaNegocioError) return { status: 422, codigo: error.codigo, detalle: error.message };
-    if (error instanceof NoEncontradoError) return { status: 404, codigo: error.codigo, detalle: error.message };
-    if (error instanceof PermisoDenegadoError) return { status: 403, codigo: error.codigo, detalle: error.message };
-    if (error instanceof NoAutenticadoError) return { status: 401, codigo: error.codigo, detalle: error.message };
-    if (error instanceof DemasiadosIntentosError) return { status: 429, codigo: error.codigo, detalle: error.message };
-    if (error instanceof ServicioNoDisponibleError) {
-      this.logger.warn(error.message);
-      return { status: 503, codigo: error.codigo, detalle: error.message };
+    if (error instanceof HttpException) return traducirHttp(error);
+    const conocido = ESTADO_POR_ERROR.find(([clase]) => error instanceof clase);
+    if (conocido) {
+      const { codigo, message } = error as ErrorConCodigo;
+      if (error instanceof ServicioNoDisponibleError) this.logger.warn(message);
+      return { status: conocido[1], codigo, detalle: message };
     }
     this.logger.error(error instanceof Error ? error.stack ?? error.message : String(error));
     return { status: 500, codigo: 'ERROR_INTERNO', detalle: 'Ocurrió un error inesperado' };
   }
+}
+
+/** Errores de Nest (validación de DTO, rutas inexistentes): su mensaje puede venir como lista. */
+function traducirHttp(error: HttpException): Traduccion {
+  const status = error.getStatus();
+  const cuerpo = error.getResponse();
+  const mensaje = typeof cuerpo === 'string' ? cuerpo : (cuerpo as { message?: string | string[] }).message ?? error.message;
+  return {
+    status,
+    codigo: status === 400 ? 'DATOS_INVALIDOS' : `HTTP_${status}`,
+    detalle: Array.isArray(mensaje) ? mensaje.join('; ') : mensaje,
+  };
 }

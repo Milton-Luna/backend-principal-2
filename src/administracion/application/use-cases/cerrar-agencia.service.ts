@@ -7,6 +7,7 @@ import { PoliticaAdministracion as Politica } from '../../../identidad/domain/po
 import { rolPrincipal } from '../../../identidad/domain/usuario';
 import type { CierreMotor, MotorFilasPort } from '../../../turnos/application/ports/out/motor-filas.port';
 import type {
+  AgenciaCatalogo,
   CatalogoPort,
   CerrojoPort,
   EventStorePort,
@@ -102,10 +103,7 @@ export class CerrarAgenciaService implements CerrarAgenciaUseCase {
     const hora = horaLocal(ahora);
     const resultados = await this.cancelarRezagados(ahora, fecha);
     for (const agencia of await this.catalogo.listarAgencias()) {
-      if (agencia.servicios.length === 0) continue;
-      const fila = await this.catalogo.obtenerFila(agencia.id, agencia.servicios[0].id);
-      if (!fila || hora < fila.horario.cierre) continue;
-      if (await this.jornadas.estaCerrada(agencia.id, fecha)) continue; // el directivo ya la cerró hoy
+      if (!(await this.pasoSuCierre(agencia, fecha, hora))) continue;
       const nombreCerrojo = `cierre:${agencia.id}:${fecha}`;
       if (!(await this.cerrojo.tomar(nombreCerrojo, TTL_CIERRE_SEG))) continue; // otro ciclo la está cerrando
       try {
@@ -115,6 +113,14 @@ export class CerrarAgenciaService implements CerrarAgenciaUseCase {
       }
     }
     return resultados;
+  }
+
+  /** Ya pasó su hora de cierre y nadie la ha cerrado hoy. */
+  private async pasoSuCierre(agencia: AgenciaCatalogo, fecha: string, hora: string): Promise<boolean> {
+    if (agencia.servicios.length === 0) return false;
+    const fila = await this.catalogo.obtenerFila(agencia.id, agencia.servicios[0].id);
+    if (!fila || hora < fila.horario.cierre) return false;
+    return !(await this.jornadas.estaCerrada(agencia.id, fecha)); // el directivo ya la cerró hoy
   }
 
   async reabrirJornada(actor: Principal, agenciaId: string, ip?: string) {
@@ -132,12 +138,7 @@ export class CerrarAgenciaService implements CerrarAgenciaUseCase {
 
   /** Un resultado, con su auditoría, por cada agencia y día que tenía rezagados. */
   private async cancelarRezagados(ahora: Date, hoy: string): Promise<ResultadoCierre[]> {
-    const porJornada = new Map<string, Turno[]>();
-    for (const turno of await this.turnos.buscarHastaDiaPorEstado(hoy, PENDIENTES)) {
-      const clave = `${turno.agenciaId}:${turno.fecha}`;
-      porJornada.set(clave, [...(porJornada.get(clave) ?? []), turno]);
-    }
-
+    const porJornada = agruparPorJornada(await this.turnos.buscarHastaDiaPorEstado(hoy, PENDIENTES));
     const resultados: ResultadoCierre[] = [];
     for (const rezagados of porJornada.values()) {
       const { agenciaId, fecha } = rezagados[0];
@@ -230,4 +231,14 @@ export class CerrarAgenciaService implements CerrarAgenciaUseCase {
       ip,
     });
   }
+}
+
+/** Agrupa los turnos por agencia y día: cada jornada se cancela y se audita aparte. */
+function agruparPorJornada(turnos: Turno[]): Map<string, Turno[]> {
+  const porJornada = new Map<string, Turno[]>();
+  for (const turno of turnos) {
+    const clave = `${turno.agenciaId}:${turno.fecha}`;
+    porJornada.set(clave, [...(porJornada.get(clave) ?? []), turno]);
+  }
+  return porJornada;
 }

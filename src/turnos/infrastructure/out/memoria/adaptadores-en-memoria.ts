@@ -131,6 +131,21 @@ function salePreferencial(preferenciales: number, generales: number, racha: numb
   return preferenciales > 0 && (racha < k || generales === 0);
 }
 
+/** Los primeros `cantidad` turnos en el orden en que el motor los entregaría (regla K). */
+function ordenDeEntrega(fila: { pref: EnFila[]; gen: EnFila[]; racha: number }, k: number, cantidad: number): TurnoEntregado[] {
+  const enOrden: TurnoEntregado[] = [];
+  let pref = 0;
+  let gen = 0;
+  let racha = fila.racha;
+  while (enOrden.length < cantidad) {
+    const usarPref = salePreferencial(fila.pref.length - pref, fila.gen.length - gen, racha, k);
+    const turno = usarPref ? fila.pref[pref++] : fila.gen[gen++];
+    racha = usarPref ? racha + 1 : 0;
+    enOrden.push({ ...turno, tipoAtencion: usarPref ? 'PREFERENCIAL' : 'GENERAL' });
+  }
+  return enOrden;
+}
+
 /** Misma regla que el script Lua del motor de filas, para probar los casos de uso. */
 export class MotorFilasEnMemoria implements MotorFilasPort {
   private readonly filas = new Map<string, { pref: EnFila[]; gen: EnFila[]; seq: number; racha: number }>();
@@ -173,19 +188,8 @@ export class MotorFilasEnMemoria implements MotorFilasPort {
     const metadatos = metadatosPagina(solicitud, total);
     if (desplazamiento >= total) return { elementos, ...metadatos };
 
-    let pref = 0;
-    let gen = 0;
-    let racha = fila.racha;
-    const fin = Math.min(total, desplazamiento + tamano);
-    for (let posicion = 0; posicion < fin; posicion++) {
-      const usarPref = salePreferencial(fila.pref.length - pref, fila.gen.length - gen, racha, k);
-      const turno = usarPref ? fila.pref[pref++] : fila.gen[gen++];
-      racha = usarPref ? racha + 1 : 0;
-      if (posicion >= desplazamiento) {
-        elementos.push({ ...turno, tipoAtencion: usarPref ? 'PREFERENCIAL' : 'GENERAL' });
-      }
-    }
-    return { elementos, ...metadatos };
+    const enOrden = ordenDeEntrega(fila, k, Math.min(total, desplazamiento + tamano));
+    return { elementos: enOrden.slice(desplazamiento), ...metadatos };
   }
 
   async personasDelante(filaId: string, turnoId: string, k: number): Promise<number | null> {

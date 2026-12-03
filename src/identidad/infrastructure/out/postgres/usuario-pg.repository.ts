@@ -5,12 +5,13 @@ import type { AsignacionRol, Rol } from '../../../../compartido/domain/principal
 import { PG_POOL } from '../../../../compartido/infrastructure/recursos';
 import type { AsignacionGuardada, CuentaUsuario, TipoDocumento } from '../../../domain/usuario';
 import type { ProveedorOidc } from '../../../application/ports/out/identidad.ports';
-import type {
-  CambiosUsuario,
-  FiltroUsuarios,
-  NuevoUsuario,
-  PaginaUsuarios,
-  UsuarioRepository,
+import {
+  type CambiosUsuario,
+  type FiltroUsuarios,
+  type NuevoUsuario,
+  opcionalesDeNuevoUsuario,
+  type PaginaUsuarios,
+  type UsuarioRepository,
 } from '../../../application/ports/out/usuario.repository';
 
 interface FilaUsuario {
@@ -90,21 +91,13 @@ export class UsuarioPgRepository implements UsuarioRepository {
   }
 
   async crear(n: NuevoUsuario): Promise<CuentaUsuario> {
+    const o = opcionalesDeNuevoUsuario(n);
     const id = await this.enTransaccion(async (c) => {
       const { rows } = await c.query<{ id: string }>(
         `INSERT INTO usuario (email, nombre, tipo_documento, numero_documento, fecha_nacimiento,
                               password_hash, email_verificado, debe_cambiar_password)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-        [
-          n.email,
-          n.nombre,
-          n.tipoDocumento ?? null,
-          n.numeroDocumento ?? null,
-          n.fechaNacimiento ?? null,
-          n.passwordHash ?? null,
-          n.emailVerificado,
-          n.debeCambiarPassword ?? false,
-        ],
+        [n.email, n.nombre, o.tipoDocumento, o.numeroDocumento, o.fechaNacimiento, o.passwordHash, n.emailVerificado, o.debeCambiarPassword],
       );
       await c.query(
         `INSERT INTO asignacion_rol (usuario_id, rol, agencia_id, servicio_id, asignado_por) VALUES ($1, $2, $3, $4, $5)`,

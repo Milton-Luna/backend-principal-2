@@ -175,6 +175,19 @@ async function mezclar(semilla: number): Promise<string[]> {
 
   const personas = ['a', 'b', 'c', 'd'];
   const revisar = new RevisarVencimientosService(e.turnos, e.catalogo, e.motor, e.eventos, e.notificador, e.ids, e.reloj, new CerrojoEnMemoria());
+  // El funcionario devuelve a la fila general el turno preferencial que tiene en su ventanilla.
+  const negarPreferencial = async (quien: Principal) => {
+    const [enVentanilla] = await e.turnos.buscarEnVentanilla(quien.id);
+    if (!enVentanilla) return;
+    await e.atender.ejecutar({ turnoId: enVentanilla.id, accion: 'VERIFICAR_PREFERENCIAL', funcionario: quien, cumplePreferencial: false });
+  };
+  // El asociado cancela su turno o, si está próximo, confirma su presencia.
+  const cancelarOConfirmar = async (persona: string, cancelar: boolean) => {
+    const turno = await e.turnos.buscarActivoDeAsociado(persona);
+    if (!turno) return;
+    if (cancelar) await e.cancelar.ejecutar({ turnoId: turno.id, solicitante: asociado(persona) });
+    else if (turno.estado === EstadoTurno.PROXIMO && turno.confirmarPresencia(e.reloj.ahora())) await e.turnos.actualizar(turno);
+  };
   const operaciones = personas.map((p) => async () => {
     await pausar(20);
     await e.solicitar.ejecutar(comando(p, `k-${p}`, azar() < 0.4));
@@ -187,16 +200,8 @@ async function mezclar(semilla: number): Promise<string[]> {
       await pausar(120);
       if (tipo < 0.35) return void (await e.llamarUno(quien));
       if (tipo < 0.45) return void (await revisar.ejecutar());
-      if (tipo < 0.6) {
-        const [enVentanilla] = await e.turnos.buscarEnVentanilla(quien.id);
-        if (!enVentanilla) return;
-        await e.atender.ejecutar({ turnoId: enVentanilla.id, accion: 'VERIFICAR_PREFERENCIAL', funcionario: quien, cumplePreferencial: false });
-        return;
-      }
-      const turno = await e.turnos.buscarActivoDeAsociado(persona);
-      if (!turno) return;
-      if (tipo < 0.85) await e.cancelar.ejecutar({ turnoId: turno.id, solicitante: asociado(persona) });
-      else if (turno.estado === EstadoTurno.PROXIMO && turno.confirmarPresencia(e.reloj.ahora())) await e.turnos.actualizar(turno);
+      if (tipo < 0.6) return void (await negarPreferencial(quien));
+      await cancelarOConfirmar(persona, tipo < 0.85);
     });
   }
   await Promise.allSettled(operaciones.map((operar) => operar()));

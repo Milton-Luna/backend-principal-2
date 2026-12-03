@@ -8,13 +8,10 @@ import { Pool } from 'pg';
 import { leerConfig } from '../compartido/infrastructure/config';
 import { PoliticaContrasena } from '../identidad/domain/politica-contrasena';
 import { Argon2PasswordAdapter } from '../identidad/infrastructure/out/argon2-password.adapter';
+import { cargarEntorno } from './cargar-entorno';
 
 async function main(): Promise<void> {
-  try {
-    process.loadEnvFile();
-  } catch {
-    /* sin .env */
-  }
+  cargarEntorno();
   const email = (process.env.SUPERADMIN_EMAIL ?? '').trim().toLowerCase();
   const clave = process.env.SUPERADMIN_PASSWORD_TEMPORAL ?? '';
   if (!email) throw new Error('Defina SUPERADMIN_EMAIL');

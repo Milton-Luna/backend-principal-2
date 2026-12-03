@@ -25,39 +25,63 @@ export async function llamarServicio<T>(
   token: string,
   metodo: string,
   ruta: string,
-  { cuerpo, reintentable, tiempoLimiteMs = TIEMPO_LIMITE_SERVICIOS_MS, estadosSinDatos = [] }: Opciones,
+  opciones: Opciones,
 ): Promise<Respuesta<T>> {
-  const intentos = reintentable ? 3 : 1;
+  const intentos = opciones.reintentable ? 3 : 1;
   let ultimoError: unknown;
   for (let intento = 1; intento <= intentos; intento++) {
-    let respuesta: Response;
-    try {
-      respuesta = await fetch(`${baseUrl}${ruta}`, {
-        method: metodo,
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Service-Token': token,
-          'X-Request-Id': requestIdActual() ?? randomUUID(),
-        },
-        body: cuerpo === undefined ? undefined : JSON.stringify(cuerpo),
-        signal: AbortSignal.timeout(tiempoLimiteMs),
-      });
-    } catch (error) {
-      ultimoError = error; // red caída o tiempo límite: se puede reintentar
+    const envio = await enviar(`${baseUrl}${ruta}`, token, metodo, opciones);
+    if ('fallo' in envio) {
+      ultimoError = envio.fallo; // red caída o tiempo límite: se puede reintentar
       continue;
     }
-    if (respuesta.status >= 500) {
-      ultimoError = new Error(`respondió ${respuesta.status}`);
+    if (envio.respuesta.status >= 500) {
+      ultimoError = new Error(`respondió ${envio.respuesta.status}`);
       continue;
     }
-    if (respuesta.status === 204 || respuesta.status === 404 || estadosSinDatos.includes(respuesta.status)) {
-      return { status: respuesta.status, datos: null };
-    }
-    if (respuesta.status >= 400) {
-      // Error de contrato: reintentar no sirve.
-      throw new Error(`${metodo} ${ruta} rechazado con ${respuesta.status}: ${await respuesta.text()}`);
-    }
-    return { status: respuesta.status, datos: (await respuesta.json()) as T };
+    return leerRespuesta<T>(envio.respuesta, `${metodo} ${ruta}`, opciones.estadosSinDatos);
   }
   throw new ServicioNoDisponibleError(`${baseUrl} no disponible (${String(ultimoError)})`);
+}
+
+type Envio = { respuesta: Response } | { fallo: unknown };
+
+/** Envía la petición. Un fallo de red o del tiempo límite se devuelve, no se lanza, para reintentar. */
+async function enviar(
+  url: string,
+  token: string,
+  metodo: string,
+  { cuerpo, tiempoLimiteMs = TIEMPO_LIMITE_SERVICIOS_MS }: Opciones,
+): Promise<Envio> {
+  try {
+    const respuesta = await fetch(url, {
+      method: metodo,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Service-Token': token,
+        'X-Request-Id': requestIdActual() ?? randomUUID(),
+      },
+      body: cuerpo === undefined ? undefined : JSON.stringify(cuerpo),
+      signal: AbortSignal.timeout(tiempoLimiteMs),
+    });
+    return { respuesta };
+  } catch (error) {
+    return { fallo: error };
+  }
+}
+
+/** 204, 404 y los estados indicados devuelven datos null; otro 4xx es un error de contrato. */
+async function leerRespuesta<T>(
+  respuesta: Response,
+  operacion: string,
+  estadosSinDatos: readonly number[] = [],
+): Promise<Respuesta<T>> {
+  if (respuesta.status === 204 || respuesta.status === 404 || estadosSinDatos.includes(respuesta.status)) {
+    return { status: respuesta.status, datos: null };
+  }
+  if (respuesta.status >= 400) {
+    // Reintentar no sirve.
+    throw new Error(`${operacion} rechazado con ${respuesta.status}: ${await respuesta.text()}`);
+  }
+  return { status: respuesta.status, datos: (await respuesta.json()) as T };
 }

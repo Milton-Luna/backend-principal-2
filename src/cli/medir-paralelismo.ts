@@ -29,11 +29,22 @@ import { resumir } from './estadisticas';
 type Modo = 'secuencial' | 'paralelo';
 const MODOS: Record<Modo, Combinar> = { secuencial: enSecuencia, paralelo: enParalelo };
 
-async function main(): Promise<void> {
+interface Argumentos {
+  asociadoId: string;
+  n: number;
+  calentamiento: number;
+  retardoMs: number;
+  hora: string;
+}
+
+function leerArgumentos(): Argumentos {
   const [asociadoId, repeticiones = '100', calentamiento = '10', retardo = '0', hora = '10:00'] = process.argv.slice(2);
   if (!asociadoId) throw new Error('Uso: medir-paralelismo <asociadoId> [repeticiones] [calentamiento] [retardoMs]');
-  const n = Number(repeticiones);
-  const retardoMs = Number(retardo);
+  return { asociadoId, n: Number(repeticiones), calentamiento: Number(calentamiento), retardoMs: Number(retardo), hora };
+}
+
+async function main(): Promise<void> {
+  const { asociadoId, n, calentamiento, retardoMs, hora } = leerArgumentos();
   // Solo se mide la consulta: las tareas programadas no deben correr en este proceso.
   process.env.VENCIMIENTOS_INTERVALO_SEG = '0';
   process.env.CIERRE_INTERVALO_SEG = '0';
@@ -93,7 +104,7 @@ async function main(): Promise<void> {
 
     // Calentamiento: conexiones, JIT y la caché del catálogo. Luego se alterna el orden de los
     // modos en cada repetición para que ninguno se beneficie de ir primero.
-    for (let i = 0; i < Number(calentamiento); i++) for (const modo of ['secuencial', 'paralelo'] as Modo[]) await una(modo);
+    for (let i = 0; i < calentamiento; i++) for (const modo of ['secuencial', 'paralelo'] as Modo[]) await una(modo);
     for (let i = 0; i < n; i++) {
       const orden: Modo[] = i % 2 === 0 ? ['secuencial', 'paralelo'] : ['paralelo', 'secuencial'];
       for (const modo of orden) {
@@ -105,7 +116,7 @@ async function main(): Promise<void> {
 
     const resultado = {
       repeticiones: n,
-      calentamiento: Number(calentamiento),
+      calentamiento,
       retardoSimuladoMs: retardoMs,
       franja: hora,
       conEsperaEstimada: (await casos.paralelo.ejecutar(asociadoId))?.esperaEstimadaMin !== null,

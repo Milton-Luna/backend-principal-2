@@ -12,7 +12,8 @@ export default tseslint.config(
       sourceType: 'module',
     },
     rules: {
-      complexity: ['warning', { max: 7 }],
+      // Complejidad ciclomática máxima por función: obliga a dividir la lógica en piezas pequeñas.
+      complexity: ['error', { max: 7 }],
     },
   },
 );

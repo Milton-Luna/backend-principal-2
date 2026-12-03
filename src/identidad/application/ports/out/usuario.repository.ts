@@ -20,6 +20,17 @@ export interface NuevoUsuario {
   identidad?: { proveedor: ProveedorOidc; sujeto: string };
 }
 
+/** Los campos opcionales de una cuenta nueva con su valor por defecto; lo comparten los adaptadores. */
+export function opcionalesDeNuevoUsuario(n: NuevoUsuario) {
+  return {
+    tipoDocumento: n.tipoDocumento ?? null,
+    numeroDocumento: n.numeroDocumento ?? null,
+    fechaNacimiento: n.fechaNacimiento ?? null,
+    passwordHash: n.passwordHash ?? null,
+    debeCambiarPassword: n.debeCambiarPassword ?? false,
+  };
+}
+
 export interface CambiosUsuario {
   nombre?: string;
   tipoDocumento?: TipoDocumento | null;

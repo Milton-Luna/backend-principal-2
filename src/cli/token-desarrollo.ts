@@ -6,20 +6,22 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { AsignacionRol } from '../compartido/domain/principal';
+import { cargarEntorno } from './cargar-entorno';
 import { firmarTokenDePrueba } from './firmar-token';
 
+/** La agencia y el servicio solo se incluyen si se pasaron. */
+function asignacionDe(rol: string, agenciaId?: string, servicioId?: string): AsignacionRol {
+  return { rol, ...(agenciaId ? { agenciaId } : {}), ...(servicioId ? { servicioId } : {}) } as AsignacionRol;
+}
+
 async function main(): Promise<void> {
-  try {
-    process.loadEnvFile();
-  } catch {
-    /* sin .env */
-  }
+  cargarEntorno();
   if (process.env.NODE_ENV === 'production') throw new Error('No disponible en producción');
   const secreto = process.env.JWT_SECRETO ?? '';
   if (secreto.length < 32) throw new Error('Defina JWT_SECRETO (32 caracteres o más) en .env');
 
   const [rol = 'ASOCIADO', usuarioId = randomUUID(), agenciaId, servicioId] = process.argv.slice(2);
-  const asignacion = { rol, ...(agenciaId ? { agenciaId } : {}), ...(servicioId ? { servicioId } : {}) } as AsignacionRol;
+  const asignacion = asignacionDe(rol, agenciaId, servicioId);
   console.log(await firmarTokenDePrueba(secreto, usuarioId, [asignacion]));
 }
 

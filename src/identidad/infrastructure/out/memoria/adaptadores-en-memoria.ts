@@ -12,12 +12,13 @@ import type {
   TokenAcceso,
 } from '../../../application/ports/out/seguridad.ports';
 import type { AlmacenTemporalPort, LimitadorPort, Sesion, SesionesPort } from '../../../application/ports/out/sesiones.port';
-import type {
-  CambiosUsuario,
-  FiltroUsuarios,
-  NuevoUsuario,
-  PaginaUsuarios,
-  UsuarioRepository,
+import {
+  type CambiosUsuario,
+  type FiltroUsuarios,
+  type NuevoUsuario,
+  opcionalesDeNuevoUsuario,
+  type PaginaUsuarios,
+  type UsuarioRepository,
 } from '../../../application/ports/out/usuario.repository';
 
 /**
@@ -60,12 +61,8 @@ export class UsuariosEnMemoria implements UsuarioRepository {
       id: randomUUID(),
       email: n.email,
       nombre: n.nombre,
-      tipoDocumento: n.tipoDocumento ?? null,
-      numeroDocumento: n.numeroDocumento ?? null,
-      fechaNacimiento: n.fechaNacimiento ?? null,
-      passwordHash: n.passwordHash ?? null,
+      ...opcionalesDeNuevoUsuario(n),
       mfaSecretoCifrado: null,
-      debeCambiarPassword: n.debeCambiarPassword ?? false,
       emailVerificado: n.emailVerificado,
       activo: true,
       creadoEn: new Date(),
@@ -115,19 +112,31 @@ export class UsuariosEnMemoria implements UsuarioRepository {
     return [...this.cuentas.values()].filter((c) => c.activo && c.roles.some((r) => r.rol === 'SUPERADMIN')).length;
   }
   async listar(f: FiltroUsuarios): Promise<PaginaUsuarios> {
-    const todos = [...this.cuentas.values()].filter(
-      (c) =>
-        (!f.texto || `${c.nombre} ${c.email}`.toLowerCase().includes(f.texto.toLowerCase())) &&
-        (!f.rol || c.roles.some((r) => r.rol === f.rol)) &&
-        (!f.agencias || c.roles.some((r) => r.agenciaId && f.agencias!.includes(r.agenciaId))) &&
-        (f.activo === undefined || c.activo === f.activo),
-    );
+    const todos = [...this.cuentas.values()].filter((c) => cumpleFiltro(c, f));
     const inicio = (f.pagina - 1) * f.tamano;
     return { elementos: todos.slice(inicio, inicio + f.tamano).map((c) => this.copia(c)!), total: todos.length };
   }
   private copia(c?: CuentaUsuario): CuentaUsuario | null {
     return c ? { ...c, roles: c.roles.map((r) => ({ ...r })) } : null;
   }
+}
+
+/** Los mismos filtros que aplica el repositorio de PostgreSQL. */
+function cumpleFiltro(c: CuentaUsuario, f: FiltroUsuarios): boolean {
+  return (
+    coincideTexto(c, f.texto) &&
+    (!f.rol || c.roles.some((r) => r.rol === f.rol)) &&
+    tieneRolEnAgencias(c, f.agencias) &&
+    (f.activo === undefined || c.activo === f.activo)
+  );
+}
+
+function coincideTexto(c: CuentaUsuario, texto?: string): boolean {
+  return !texto || `${c.nombre} ${c.email}`.toLowerCase().includes(texto.toLowerCase());
+}
+
+function tieneRolEnAgencias(c: CuentaUsuario, agencias?: string[]): boolean {
+  return !agencias || c.roles.some((r) => r.agenciaId && agencias.includes(r.agenciaId));
 }
 
 /** Hash falso y rápido: solo para pruebas de los casos de uso (el real es Argon2id). */

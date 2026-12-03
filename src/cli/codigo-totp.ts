@@ -12,6 +12,7 @@ import { Pool } from 'pg';
 import { leerConfig } from '../compartido/infrastructure/config';
 import { AesGcmAdapter } from '../identidad/infrastructure/out/seguridad/aes-gcm.adapter';
 import { codigoTotp } from '../identidad/infrastructure/out/seguridad/totp.adapter';
+import { cargarEntorno } from './cargar-entorno';
 
 async function secretoGuardado(correo: string): Promise<string> {
   const pool = new Pool({ connectionString: leerConfig().databaseUrl, max: 1 });
@@ -29,11 +30,7 @@ async function secretoGuardado(correo: string): Promise<string> {
 }
 
 async function main(): Promise<void> {
-  try {
-    process.loadEnvFile();
-  } catch {
-    /* sin .env: en Docker las variables vienen del compose */
-  }
+  cargarEntorno();
   if (process.env.NODE_ENV === 'production') throw new Error('No disponible en producción (use -e NODE_ENV=development)');
 
   const argumentos = process.argv.slice(2);
